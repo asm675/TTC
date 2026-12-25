@@ -1,0 +1,40 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: "**/requirements*.txt"
+      - run: pip install -r requirements-dev.txt
+      - run: pytest -q
+
+  full-system:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      COMPOSE_FILE: docker-compose.yml:tests/docker-compose.ci.yml
+      REPLAY_FILE: sample_data/snapshots.jsonl
+      SLACK_WEBHOOK_URL: http://slack:9000/
+    steps:
+      - uses: actions/checkout@v5
+      - run: docker compose up --build --detach
+      - run: python3 tests/full_system.py
+      - if: always()
+        run: docker compose ps --all && docker compose logs --tail 60
