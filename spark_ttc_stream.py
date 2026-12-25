@@ -1,6 +1,15 @@
 import os
 from pyspark.sql import SparkSession, functions as F, types as T, Window as W
 
+ROLLING_TRAINS = 10  # departures in the rolling window
+MIN_HISTORY = 5  # headways needed before the rolling stats mean anything
+MAX_POLL_GAP_SEC = 180  # after a longer silence, departures may have been missed
+NEARLY_DUE_SEC = 90  # a train further away than this can't have left yet
+LOOKBACK_SEC = 3 * 3600  # stored history that is read back for the rolling window
+# Each departure is known to the nearest minute, so a headway (the difference of two)
+# varies by about 60 / sqrt(6) seconds even when trains run perfectly evenly.
+ROUNDING_STD_MIN = 0.41
+
 
 def get_cfg():
     return {
@@ -19,6 +28,7 @@ def build_spark():
     spark = (
         SparkSession.builder.appName("ttc-stream")
         .config("spark.sql.session.timeZone", "UTC")
+        .config("spark.sql.shuffle.partitions", "4")
         .config("spark.streaming.stopGracefullyOnShutdown", "true")
         .getOrCreate()
     )
@@ -32,7 +42,7 @@ def read_kafka_stream(spark, broker, topic):
         .option("kafka.bootstrap.servers", broker)
         .option("kafka.security.protocol", "PLAINTEXT")
         .option("subscribe", topic)
-        .option("startingOffsets", "latest")
+        .option("startingOffsets", "earliest")
         .option("failOnDataLoss", "false")
         .load()
     )
@@ -124,7 +134,8 @@ def parse_stream(raw_df, outer_schema):
     Takes a raw DataFrame from a streaming source and transforms it into two DataFrames:
     one preserving the raw JSON and another with parsed, flattened departure information.
     The function explodes nested arrays of stops, routes, and stop_times, filters for
-    subway routes, and converts timestamps to Toronto timezone.
+    subway routes. Every document gets a deterministic _id, so a retried batch
+    overwrites its own documents instead of adding duplicates.
 
     Args:
         raw_df: Input DataFrame with a 'value' column containing JSON transit data.
@@ -133,27 +144,37 @@ def parse_stream(raw_df, outer_schema):
 
     Returns:
         tuple: A pair of DataFrames (raw_json, df) where:
-            - raw_json: DataFrame with columns 'raw_json' (string) and 'ingest_ts' (timestamp).
+            - raw_json: DataFrame with columns '_id', 'raw_json' (string),
+              'snapshot_ts' (Unix timestamp) and 'ingest_ts' (timestamp).
             - df: Flattened DataFrame with columns:
+                - _id: Platform, route, snapshot and position of the train
                 - uri: Transit URI identifier
                 - time: Original time field
                 - snapshot_ts: Unix timestamp of the snapshot
-                - snapshot_dt: Timestamp converted to America/Toronto timezone
+                - snapshot_dt: Snapshot time as a UTC timestamp
                 - station_uri: Station identifier
                 - stop_uri: Stop identifier
                 - route_uri: Route identifier (filtered to end with '_subway')
                 - route_name: Human-readable route name
-                - dep_ts: Departure timestamp
+                - train_no: Position in the platform's list of next trains, from 0
+                - dep_ts: Predicted departure timestamp
                 - shape: Route shape identifier
                 - ts: Processing timestamp
     """
 
+    value = F.col("value").cast("string")
     raw_json = raw_df.select(
-        F.col("value").cast("string").alias("raw_json"),
+        F.concat_ws(
+            ":",
+            F.get_json_object(value, "$.station_uri"),
+            F.get_json_object(value, "$.snapshot_ts"),
+        ).alias("_id"),
+        value.alias("raw_json"),
+        F.get_json_object(value, "$.snapshot_ts").cast("long").alias("snapshot_ts"),
         F.current_timestamp().alias("ingest_ts"),
     )
     # departures (derived)
-    parsed = F.from_json(F.col("value").cast("string"), outer_schema).alias("msg")
+    parsed = F.from_json(value, outer_schema).alias("msg")
     df = (
         raw_df.select(parsed)
         .select("msg.snapshot_ts", "msg.station_uri", "msg.payload.*")
@@ -181,19 +202,21 @@ def parse_stream(raw_df, outer_schema):
             "stop_uri",
             F.col("route.uri").alias("route_uri"),
             F.col("route.name").alias("route_name"),
-            F.explode("route.stop_times").alias("st"),
+            F.posexplode("route.stop_times").alias("train_no", "st"),
         )
         .select(
+            F.concat_ws(":", "stop_uri", "route_uri", "snapshot_ts", "train_no").alias(
+                "_id"
+            ),
             "uri",
             "time",
             "snapshot_ts",
-            F.from_utc_timestamp(
-                F.from_unixtime(F.col("snapshot_ts")), F.lit("America/Toronto")
-            ).alias("snapshot_dt"),
+            F.timestamp_seconds("snapshot_ts").alias("snapshot_dt"),
             "station_uri",
             "stop_uri",
             "route_uri",
             "route_name",
+            "train_no",
             F.col("st.departure_timestamp").alias("dep_ts"),
             F.col("st.shape").alias("shape"),
             F.current_timestamp().alias("ts"),
@@ -202,92 +225,146 @@ def parse_stream(raw_df, outer_schema):
     return raw_json, df
 
 
-def write_mongo_stream(df, uri, db, coll, chk_dir):
+def mongo_options(cfg, coll):
+    return {
+        "connection.uri": cfg["MONGODB_URI"],
+        "database": cfg["DB_NAME"],
+        "collection": coll,
+    }
+
+
+def headway_metrics(departures):
+    """
+    Turn predicted departures into one row per train that left, with its headway.
+
+    Each snapshot repeats predictions for trains that earlier snapshots already
+    listed, so predictions can't be compared directly. Instead, each platform's
+    snapshots are compared in order: once the next train looks more like the
+    previous snapshot's second train than its first, the first train has left,
+    provided it was nearly due (the service's predictions sometimes freeze).
+    Its last prediction becomes its departure time.
+
+    Args:
+        departures: Batch DataFrame of flattened departures (see parse_stream).
+
+    Returns:
+        DataFrame: headway_mins, rolling mean and standard deviation of up to
+        ROLLING_TRAINS earlier headways on the same platform, z-score and anomaly
+        flag (|z| > 3). Headways are null for the first train after a silence.
+    """
+    platform = ["station_uri", "route_uri", "stop_uri"]
+    in_order = W.partitionBy(*platform).orderBy("snapshot_ts")
+
+    polls = (
+        departures.groupBy(*platform, "snapshot_ts", "snapshot_dt")
+        .agg(
+            F.min(F.when(F.col("train_no") == 0, F.col("dep_ts"))).alias("first_ts"),
+            F.min(F.when(F.col("train_no") == 1, F.col("dep_ts"))).alias("second_ts"),
+        )
+        .withColumn("prev_first", F.lag("first_ts").over(in_order))
+        .withColumn("prev_second", F.lag("second_ts").over(in_order))
+        .withColumn(
+            "after_silence",
+            F.coalesce(
+                F.col("snapshot_ts") - F.lag("snapshot_ts").over(in_order)
+                > MAX_POLL_GAP_SEC,
+                F.lit(True),
+            ),
+        )
+        .withColumn("run", F.sum(F.col("after_silence").cast("int")).over(in_order))
+    )
+    moved = F.col("first_ts") - F.col("prev_first")
+    was_due = F.col("prev_first") - F.col("snapshot_ts") <= NEARLY_DUE_SEC
+    has_left = was_due & F.when(
+        F.col("prev_second").isNotNull(),
+        F.abs(F.col("first_ts") - F.col("prev_second")) < F.abs(moved),
+    ).otherwise(moved > 90)
+
+    earlier = in_order.rowsBetween(-ROLLING_TRAINS, -1)
+    enough = F.count("headway_mins").over(earlier) >= MIN_HISTORY
     return (
-        df.writeStream.format("mongodb")
-        .option("spark.mongodb.connection.uri", uri)
-        .option("spark.mongodb.database", db)
-        .option("spark.mongodb.collection", coll)
-        .option("checkpointLocation", chk_dir)
+        polls.filter(~F.col("after_silence") & has_left)
+        .withColumn("dep_ts", F.col("prev_first"))
+        .withColumn(
+            "headway_mins",
+            F.round(
+                (
+                    F.col("dep_ts")
+                    - F.lag("dep_ts").over(
+                        W.partitionBy(*platform, "run").orderBy("snapshot_ts")
+                    )
+                )
+                / 60.0,
+                2,
+            ),
+        )
+        .withColumn(
+            "roll_mean", F.when(enough, F.avg("headway_mins").over(earlier))
+        )
+        .withColumn(
+            "roll_std", F.when(enough, F.stddev("headway_mins").over(earlier))
+        )
+        .withColumn(
+            "z",
+            (F.col("headway_mins") - F.col("roll_mean"))
+            / F.greatest(F.col("roll_std"), F.lit(ROUNDING_STD_MIN)),
+        )
+        .withColumn("anomaly", F.coalesce(F.abs(F.col("z")) > 3, F.lit(False)))
+        .select(
+            F.concat_ws(":", "stop_uri", "route_uri", "snapshot_ts").alias("_id"),
+            *platform,
+            "dep_ts",
+            "headway_mins",
+            "roll_mean",
+            "roll_std",
+            "z",
+            "anomaly",
+            "snapshot_ts",
+            "snapshot_dt",
+        )
+    )
+
+
+def start_raw_stream(raw_json, cfg):
+    return (
+        raw_json.writeStream.format("mongodb")
+        .options(**mongo_options(cfg, cfg["RAW_COLL"]))
+        .option("checkpointLocation", os.path.join(cfg["CHK_DIR"], "raw_direct"))
         .start()
     )
 
 
-def start_metrics_stream(departures_df, cfg):
+def start_departures_stream(departures_df, cfg):
     """
-    Start a streaming query that computes headway metrics and anomaly detection for departures.
-
-    For each micro-batch of departure data, this function:
-    1. Calculates headway (time between consecutive departures) per route and station.
-    2. Computes rolling statistics (mean, std dev) over the last K departures.
-    3. Performs z-score based anomaly detection (|z| > 3).
-    4. Appends the enriched metrics to MongoDB.
-
-    Args:
-        departures_df: Streaming DataFrame containing departure records with columns:
-                      station_uri, route_uri, dep_ts, snapshot_ts, snapshot_dt.
-        cfg: Configuration dictionary containing:
-            - MONGODB_URI: MongoDB connection string
-            - DB_NAME: Target database name
-            - MET_COLL: Metrics collection name
-            - CHK_DIR: Checkpoint directory path for streaming state
-
-    Returns:
-        StreamingQuery: The active streaming query object. Call .awaitTermination()
-                       or .stop() to manage the stream lifecycle.
+    Store each micro-batch of departures, then compute headway metrics from it and
+    the recent history in MongoDB. One micro-batch alone is too short for rolling stats.
     """
 
     def process_batch(batch_df, batch_id: int):
-        w = W.partitionBy("route_uri", "station_uri").orderBy("dep_ts")
-        dep2 = batch_df.withColumn(
-            "headway_sec",
-            F.col("dep_ts").cast("long") - F.lag(F.col("dep_ts").cast("long")).over(w),
-        ).withColumn("headway_mins", F.round(F.col("headway_sec") / 60.0, 2))
-
-        # 2) Rolling stats (last K rows) within THIS batch
-        K = 10
-        w_k = (
-            W.partitionBy("route_uri", "station_uri")
-            .orderBy("dep_ts")
-            .rowsBetween(-K, -1)
-        )
-        metrics = (
-            dep2.withColumn("roll_mean", F.avg("headway_mins").over(w_k))
-            .withColumn("roll_std", F.stddev("headway_mins").over(w_k))
-            .withColumn(
-                "z",
-                F.when(
-                    F.col("roll_std").isNull() | (F.col("roll_std") == 0), F.lit(None)
-                ).otherwise(
-                    (F.col("headway_mins") - F.col("roll_mean")) / F.col("roll_std")
-                ),
+        batch_df.persist()
+        try:
+            start = batch_df.agg(F.min("snapshot_ts")).first()[0]
+            if start is None:
+                return
+            batch_df.write.format("mongodb").mode("append").options(
+                **mongo_options(cfg, cfg["DER_COLL"])
+            ).save()
+            history = (
+                batch_df.sparkSession.read.format("mongodb")
+                .schema(batch_df.schema)
+                .options(**mongo_options(cfg, cfg["DER_COLL"]))
+                .load()
+                .filter(F.col("snapshot_ts") >= start - LOOKBACK_SEC)
             )
-            .withColumn("anomaly", F.abs(F.col("z")) > F.lit(3))
-            .select(
-                "station_uri",
-                "route_uri",
-                "dep_ts",
-                "headway_mins",
-                "roll_mean",
-                "roll_std",
-                "z",
-                "anomaly",
-                "snapshot_ts",
-                "snapshot_dt",
-            )
-        )
-        (
-            metrics.write.format("mongodb")
-            .option("spark.mongodb.connection.uri", cfg["MONGODB_URI"])
-            .option("spark.mongodb.database", cfg["DB_NAME"])
-            .option("spark.mongodb.collection", cfg["MET_COLL"])
-            .mode("append")
-            .save()
-        )
+            headway_metrics(history).filter(F.col("snapshot_ts") >= start).write.format(
+                "mongodb"
+            ).mode("append").options(**mongo_options(cfg, cfg["MET_COLL"])).save()
+        finally:
+            batch_df.unpersist()
 
     return (
         departures_df.writeStream.option(
-            "checkpointLocation", os.path.join(cfg["CHK_DIR"], "metrics")
+            "checkpointLocation", os.path.join(cfg["CHK_DIR"], "departures")
         )
         .foreachBatch(process_batch)
         .start()
@@ -297,27 +374,12 @@ def start_metrics_stream(departures_df, cfg):
 def main():
     cfg = get_cfg()
     spark = build_spark()
-    outer = schemas()
 
     raw_df = read_kafka_stream(spark, cfg["BROKER"], cfg["TOPIC"])
-    raw_json, departures = parse_stream(raw_df, outer)
+    raw_json, departures = parse_stream(raw_df, schemas())
 
-    write_mongo_stream(
-        departures,
-        cfg["MONGODB_URI"],
-        cfg["DB_NAME"],
-        cfg["DER_COLL"],
-        os.path.join(cfg["CHK_DIR"], "derived_direct"),
-    )
-    write_mongo_stream(
-        raw_json,
-        cfg["MONGODB_URI"],
-        cfg["DB_NAME"],
-        cfg["RAW_COLL"],
-        os.path.join(cfg["CHK_DIR"], "raw_direct"),
-    )
-
-    start_metrics_stream(departures, cfg)
+    start_raw_stream(raw_json, cfg)
+    start_departures_stream(departures, cfg)
 
     spark.streams.awaitAnyTermination()
 

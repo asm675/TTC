@@ -1,0 +1,20 @@
+FROM apache/spark:3.5.8-java17-python3
+
+# Connectors are added at build time, so starting the job needs no downloads.
+ARG MAVEN=https://repo1.maven.org/maven2
+ADD --chmod=644 \
+  ${MAVEN}/org/apache/spark/spark-sql-kafka-0-10_2.12/3.5.8/spark-sql-kafka-0-10_2.12-3.5.8.jar \
+  ${MAVEN}/org/apache/spark/spark-token-provider-kafka-0-10_2.12/3.5.8/spark-token-provider-kafka-0-10_2.12-3.5.8.jar \
+  ${MAVEN}/org/apache/kafka/kafka-clients/3.4.1/kafka-clients-3.4.1.jar \
+  ${MAVEN}/org/apache/commons/commons-pool2/2.11.1/commons-pool2-2.11.1.jar \
+  ${MAVEN}/org/mongodb/spark/mongo-spark-connector_2.12/10.5.0/mongo-spark-connector_2.12-10.5.0-all.jar \
+  /opt/spark/jars/
+
+USER root
+RUN mkdir /chk && chown spark:spark /chk
+USER spark
+
+WORKDIR /app
+COPY spark_ttc_stream.py .
+
+CMD ["/opt/spark/bin/spark-submit", "--master", "local[2]", "/app/spark_ttc_stream.py"]

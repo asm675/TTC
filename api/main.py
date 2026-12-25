@@ -1,20 +1,21 @@
 from fastapi import FastAPI, Query
-from typing import Optional, List, Dict, Any, Union
+from typing import Optional, List, Dict, Any
 from datetime import datetime, timedelta, timezone
-from pymongo import MongoClient, ASCENDING, DESCENDING
+from pymongo import MongoClient, DESCENDING
+from pymongo.errors import PyMongoError
 from dotenv import load_dotenv
-import os, datetime as dt
+import logging, os
 import httpx
 from contextlib import asynccontextmanager
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 
 load_dotenv(dotenv_path=".env")
-mongo_uri = str(os.getenv("MONGODB_URI_READONLY"))
-print(mongo_uri)
+mongo_uri = os.getenv("MONGODB_URI") or "mongodb://localhost:27017"
 SLACK_WEBHOOK_URL = os.getenv("SLACK_WEBHOOK_URL", "").strip()
-client = MongoClient(mongo_uri)
-db = client["transit_project"]
+client = MongoClient(mongo_uri, serverSelectionTimeoutMS=5000)
+db = client[os.getenv("MONGO_DB", "transit_project")]
+log = logging.getLogger("uvicorn.error")
 
 scheduler = AsyncIOScheduler(
     job_defaults={
@@ -28,16 +29,22 @@ scheduler = AsyncIOScheduler(
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     if not scheduler.running:
+        try:
+            db.departures.create_index("snapshot_ts")
+            db.departure_metrics.create_index("dep_ts")
+            db.ttc_raw_snapshots.create_index("snapshot_ts")
+        except PyMongoError as error:
+            log.warning("could not create indexes: %s", error)
         # schedule jobs
         scheduler.add_job(
-            alert_freshness,
+            freshness_job,
             "interval",
             minutes=3,
             kwargs={"minutes_threshold": 15},
             misfire_grace_time=60,
         )
         scheduler.add_job(
-            alert_gap,
+            gap_job,
             "interval",
             minutes=5,
             kwargs={"minutes": 120, "z": 3.0, "factor": 2.0, "top_n_pairs": 5},
@@ -61,35 +68,42 @@ def root():
     return {"ok": True}
 
 
+def data_lag_min() -> Optional[float]:
+    """Minutes since the newest snapshot was taken, or None if there are none yet."""
+    latest = db.ttc_raw_snapshots.find_one(
+        {"snapshot_ts": {"$ne": None}}, sort=[("snapshot_ts", DESCENDING)]
+    )
+    if not latest:
+        return None
+    return round((_now_utc().timestamp() - latest["snapshot_ts"]) / 60, 1)
+
+
 @app.get("/health")
-def get_health(thresh_min: int = 10):
+def get_health(thresh_min: int = Query(10, ge=1, le=1440)):
     """
-    Pipeline freshness check. Checks how long ago was the latest departure we ingested.
-    Returns a boolean, the computed lag in minutes, and, a small snippet of the latest record.
+    Pipeline freshness check, based on when the newest snapshot was taken. Predicted
+    departure times are in the future, so they can't show that data stopped arriving.
 
     Args:
-        thresh_min (int, optional): Staleness threshold, if the record is older than this, endpoint declares the system unhealthy. Defaults to 10.
+        thresh_min (int, optional): Staleness threshold, if the newest snapshot is older than this, endpoint declares the system unhealthy. Defaults to 10.
     """
+    lag_min = data_lag_min()
     latest = db.departures.find_one(
-        sort=[("dep_ts", -1)],
+        sort=[("snapshot_ts", DESCENDING)],
         projection={"_id": 0, "dep_ts": 1, "station_uri": 1, "route_uri": 1},
     )
-    now = datetime.now(timezone.utc)
-    lag_min = (
-        (
-            now - datetime.fromtimestamp(float(latest["dep_ts"]), tz=timezone.utc)
-        ).total_seconds()
-        / 60
-        if latest
-        else 9999
-    )
-    healthy = lag_min <= thresh_min
-    return {"healthy": healthy, "lag_min": round(lag_min, 1), "latest": latest}
+    return {
+        "healthy": lag_min is not None and lag_min <= thresh_min,
+        "lag_min": lag_min,
+        "latest": latest,
+    }
 
 
 @app.get("/metrics/headways/summary")
 def headway_summary(
-    station: Optional[str] = None, route: Optional[str] = None, minutes: int = 180
+    station: Optional[str] = None,
+    route: Optional[str] = None,
+    minutes: int = Query(180, ge=1, le=10080),
 ):
     """
     Quick summary stats of headways over a recent window. It shows count, average, p95, and
@@ -103,30 +117,27 @@ def headway_summary(
     Returns:
         Dict: Summary Stats listed above.
     """
-    since_dt = datetime.now(timezone.utc) - dt.timedelta(days=1)
-    since = int(since_dt.timestamp())
-    print(since)
+    since = int((_now_utc() - timedelta(minutes=minutes)).timestamp())
 
-    q = {"dep_ts": {"$gte": since}}
+    q: Dict[str, Any] = {"dep_ts": {"$gte": since}, "headway_mins": {"$ne": None}}
     if station:
         q["station_uri"] = station
     if route:
         q["route_uri"] = route
 
-    rows = list(db.departures_metrics.find(q, {"_id": 0, "headway_mins": 1}))
-    vals = [r["headway_mins"] for r in rows if r.get("headway_mins") is not None]
+    vals = sorted(
+        r["headway_mins"]
+        for r in db.departure_metrics.find(q, {"_id": 0, "headway_mins": 1})
+    )
     if not vals:
         return {"count": 0, "avg": None, "p95": None, "gap_rate": None}
 
-    vals.sort()
-    p95 = vals[int(0.95 * (len(vals) - 1))]
-    gap_rate = sum(v >= 2 * max(1e-9, sum(vals) / len(vals)) for v in vals) / len(vals)
-
+    avg = sum(vals) / len(vals)
     return {
         "count": len(vals),
-        "avg": sum(vals) / len(vals),
-        "p95": p95,
-        "gap_rate": round(gap_rate, 3),
+        "avg": round(avg, 2),
+        "p95": vals[int(0.95 * (len(vals) - 1))],
+        "gap_rate": round(sum(v >= 2 * avg for v in vals) / len(vals), 3),
     }
 
 
@@ -161,74 +172,102 @@ def _now_utc():
     return datetime.now(timezone.utc)
 
 
-def _ensure_list(v: Optional[Union[str, List[str]]]) -> Optional[List[str]]:
-    if v is None:
-        return None
-    if isinstance(v, list):
-        return [s for s in v if s]
-    if isinstance(v, str):
-        return [s for s in v.split(",") if s]
+def _split(values: Optional[List[str]]) -> List[str]:
+    """Accepts both ?route=a&route=b and ?route=a,b."""
+    return [v for value in values or [] for v in value.split(",") if v]
 
 
 # --- freshness alert ---
 @app.get("/alerts/freshness")
-async def alert_freshness(minutes_threshold: int = Query(15, ge=1, le=240)):
-    """Check data freshness and alert if departures are stale.
-
-    Queries the most recent departure from the database and calculates how long ago
-    it occurred. If the lag exceeds the specified threshold, sends a Slack alert.
+def alert_freshness(minutes_threshold: int = Query(15, ge=1, le=240)):
+    """
+    Report whether data has stopped arriving. Reads only; freshness_job notifies Slack.
 
     Args:
-        minutes_threshold: Maximum acceptable age in minutes for the newest departure.
+        minutes_threshold: Maximum acceptable age in minutes for the newest snapshot.
                           Must be between 1 and 240. Defaults to 15 minutes.
+    """
+    lag_min = data_lag_min()
+    return {
+        "ok": lag_min is not None and lag_min <= minutes_threshold,
+        "lag_min": lag_min,
+    }
 
-    Returns:
-        dict: If data is fresh, returns {"ok": True, "lag_min": <rounded lag>}.
-              If data is stale, returns the Slack notification response.
-              If no departures exist, sends a warning notification.
 
-    Notes:
-        - Handles both timestamp (int/float) and datetime departure values.
-        - Sends Slack notification only when data is stale or missing."""
-    latest = db.departures.find_one(
-        {},
-        sort=[("dep_ts", DESCENDING)],
-        projection={"_id": 0, "dep_ts": 1, "station_uri": 1, "route_uri": 1},
-    )
-    if not latest:
-        return await notify_slack(":warning: No departures in collection.")
-
-    dep = latest["dep_ts"]
-    dep_dt = (
-        datetime.fromtimestamp(int(dep), tz=timezone.utc)
-        if isinstance(dep, (int, float))
-        else dep
-    )
-    lag_min = (_now_utc() - dep_dt).total_seconds() / 60.0
-    ok = lag_min <= minutes_threshold
-
+async def freshness_job(minutes_threshold: int = 15):
+    """Notify Slack once when data goes stale, and again only after it has recovered."""
+    state = alert_freshness(minutes_threshold)
+    if state["ok"]:
+        db.alerts_sent.delete_one({"_id": "freshness"})
+        return
+    if db.alerts_sent.find_one({"_id": "freshness"}):
+        return
     text = (
-        f"*Freshness*: newest dep `{dep_dt.isoformat()}` "
-        f"({lag_min:.1f} min ago) — threshold {minutes_threshold} → "
-        + ("*OK* ✅" if ok else "*STALE* 🚨")
+        ":warning: *Freshness*: no snapshots have arrived yet."
+        if state["lag_min"] is None
+        else f"🚨 *Freshness*: newest snapshot is {state['lag_min']} min old "
+        f"(threshold {minutes_threshold})."
     )
-    if ok:
-        return {"ok": True, "lag_min": round(lag_min, 1)}
-    return await notify_slack(text)
+    if (await notify_slack(text))["sent"]:
+        db.alerts_sent.insert_one({"_id": "freshness", "sent_at": _now_utc()})
 
 
 # --- headway/gap alert ---
+def find_gaps(
+    stations: List[str],
+    routes: List[str],
+    minutes: int,
+    z: float,
+    factor: float,
+    top_n_pairs: int,
+) -> List[Dict[str, Any]]:
+    """Departures whose headway is far from what was typical on that platform."""
+    since_sec = int((_now_utc() - timedelta(minutes=minutes)).timestamp())
+    q: Dict[str, Any] = {
+        "dep_ts": {"$gte": since_sec},
+        "headway_mins": {"$ne": None},
+        "roll_mean": {"$ne": None},
+    }
+    if stations:
+        q["station_uri"] = {"$in": stations}
+    if routes:
+        q["route_uri"] = {"$in": routes}
+    if not stations and not routes:
+        pairs = db.departure_metrics.aggregate(
+            [
+                {"$match": {"dep_ts": {"$gte": since_sec}}},
+                {
+                    "$group": {
+                        "_id": {"s": "$station_uri", "r": "$route_uri"},
+                        "cnt": {"$sum": 1},
+                    }
+                },
+                {"$sort": {"cnt": -1}},
+                {"$limit": top_n_pairs},
+            ]
+        )
+        q["$or"] = [
+            {"station_uri": p["_id"]["s"], "route_uri": p["_id"]["r"]} for p in pairs
+        ] or [{}]
+
+    return [
+        r
+        for r in db.departure_metrics.find(q).sort([("dep_ts", 1)])
+        if abs(r["z"]) >= z or r["headway_mins"] >= factor * r["roll_mean"]
+    ]
+
+
 @app.get("/alerts/gap")
-async def alert_gap(
-    station: Optional[Union[str, List[str]]] = Query(None),
-    route: Optional[Union[str, List[str]]] = Query(None),
+def alert_gap(
+    station: Optional[List[str]] = Query(None),
+    route: Optional[List[str]] = Query(None),
     minutes: int = Query(120, ge=5, le=1440),
     z: float = Query(3.0, ge=2.0, le=5.0),
     factor: float = Query(2.0, ge=1.2, le=5.0),
     top_n_pairs: int = Query(5, ge=1, le=20),
 ):
     """
-    Detect headway (time between departures) anomalies.
+    Detect headway (time between departures) anomalies. Reads only; gap_job notifies Slack.
 
     Args:
         station: Station URI(s) to filter by
@@ -238,78 +277,30 @@ async def alert_gap(
         factor: Multiplier of typical headway to consider as anomaly (1.2-5.0)
         top_n_pairs: Number of top station-route pairs to analyze if no filters provided
     """
+    gaps = find_gaps(_split(station), _split(route), minutes, z, factor, top_n_pairs)
+    return {"ok": not gaps, "alerts": len(gaps), "gaps": gaps[-10:]}
 
-    since_sec = int((_now_utc() - timedelta(minutes=minutes)).timestamp())
 
-    stations = _ensure_list(station)
-    routes = _ensure_list(route)
+async def gap_job(minutes: int, z: float, factor: float, top_n_pairs: int):
+    """Notify Slack about headway anomalies that haven't been reported before."""
+    gaps = find_gaps([], [], minutes, z, factor, top_n_pairs)
+    sent = {
+        d["_id"] for d in db.alerts_sent.find({"_id": {"$in": [g["_id"] for g in gaps]}})
+    }
+    new = [g for g in gaps if g["_id"] not in sent]
+    if not new:
+        return
 
-    q: Dict[str, Any] = {"dep_ts": {"$gte": since_sec}}
-    if stations:
-        q["station_uri"] = {"$in": stations}
-    if routes:
-        q["route_uri"] = {"$in": routes}
-    if not stations and not routes:
-        pairs = list(
-            db.departures.aggregate(
-                [
-                    {"$match": {"dep_ts": {"$gte": since_sec}}},
-                    {
-                        "$group": {
-                            "_id": {"s": "$station_uri", "r": "$route_uri"},
-                            "cnt": {"$sum": 1},
-                        }
-                    },
-                    {"$sort": {"cnt": -1}},
-                    {"$limit": top_n_pairs},
-                ]
-            )
-        )
-        if pairs:
-            q["station_uri"] = {"$in": [p["_id"]["s"] for p in pairs]}
-            q["route_uri"] = {"$in": [p["_id"]["r"] for p in pairs]}
-
-    rows = list(
-        db.departures_metrics.find(
-            q,
-            {
-                "_id": 0,
-                "dep_ts": 1,
-                "station_uri": 1,
-                "route_uri": 1,
-                "headway_min": 1,
-                "roll_mean": 1,
-                "roll_std": 1,
-                "z": 1,
-            },
-        ).sort([("dep_ts", 1)])
-    )
-
-    alerts = []
-    for r in rows:
-        hw = r.get("headway_min")
-        typ = r.get("roll_mean") or r.get("median_headway")
-        zv = r.get("z")
-        if hw is None or typ is None:
-            continue
-        if (zv is not None and abs(zv) >= z) or (typ and hw >= factor * typ):
-            t = r["dep_ts"]
-            t_iso = (
-                datetime.fromtimestamp(int(t), tz=timezone.utc).isoformat()
-                if isinstance(t, (int, float))
-                else str(t)
-            )
-            alerts.append(
-                f"• `{t_iso}` — {r.get('station_uri')} / {r.get('route_uri')}: {hw:.1f}m (typ {typ:.1f}m, z={zv:.1f if zv is not None else float('nan')})"
-            )
-
-    if not alerts:
-        return {"ok": True, "alerts": 0}
-
-    text = f"🔔 *Headway anomalies* last {minutes}m — {len(alerts)} hits"
+    lines = [
+        f"• `{datetime.fromtimestamp(g['dep_ts'], tz=timezone.utc).isoformat()}` — "
+        f"{g['station_uri']} / {g['route_uri']} / {g['stop_uri']}: "
+        f"{g['headway_mins']:.1f}m (typ {g['roll_mean']:.1f}m, z={g['z']:.1f})"
+        for g in new
+    ]
     # keep message compact (last 10)
-    await notify_slack(text + "\n" + "\n".join(alerts[-10:]))
-    return {"ok": False, "alerts": len(alerts)}
+    text = f"🔔 *Headway anomalies* — {len(new)} new\n" + "\n".join(lines[-10:])
+    if (await notify_slack(text))["sent"]:
+        db.alerts_sent.insert_many([{"_id": g["_id"], "sent_at": _now_utc()} for g in new])
 
 
 @app.get("/alerts/scheduler")
@@ -348,7 +339,3 @@ def scheduler_info():
             }
         )
     return {"running": s.running, "jobs": jobs}
-
-
-# Recreate the app with lifespan enabled
-app.router.lifespan_context = lifespan
